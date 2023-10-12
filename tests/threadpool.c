@@ -61,15 +61,15 @@ thread_pool_shutdown_and_destroy(struct thread_pool *tpool) {
     // we need to set our shutdown variable and broadcast the condition var and it must be done atomatically
     pthread_mutex_lock(&tpool->global_lock);
 
-    tpool -> shutting_down = true;
-    pthread_cond_broadcast(&tpool -> empty_queue);
+    tpool -> shutting_down = true;                  /* Set the shutting down flag to true */
+    pthread_cond_broadcast(&tpool -> empty_queue);  /* Broadcast to everyone that the pool is shutting down */
 
     pthread_mutex_unlock(&tpool->global_lock);
 
 
     // join all the threads
 
-    
+
     // free everything to prevent memory leaks
     free(tpool);
 }
