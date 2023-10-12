@@ -91,11 +91,10 @@ thread_pool_submit(struct thread_pool *pool, fork_join_task_t task, void * data)
 
     // Set up the future task that needs to be submitted
     struct future *f;
-    f -> status = NOTSTARTED;
-    f -> task = task;
-    f -> data = data;
-    f -> return_data = NULL;
-    f -> future_owner = wrker;
+    f -> status = NOTSTARTED;   /* Enum status of future task */
+    f -> task = task;           /* Task being done by the future */
+    f -> data = data;           /* Data being passed into future task */
+    f -> return_data = NULL;    /* The data being returned, currently set to NULL since no return was made as of yet*/
 
     // Init lock and conditionals for futures
     pthread_mutex_init(&f->data_lock, NULL);
