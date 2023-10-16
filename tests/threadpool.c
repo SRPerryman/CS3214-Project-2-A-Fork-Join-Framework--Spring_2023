@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#define thread_local _Thread_local
 #include <pthread.h>
 #include <stdio.h>
 #include <errno.h>
@@ -12,112 +13,118 @@
 #include "threadpool.h"
 #include "list.h"
 
+//////////////////////////////////////////////////////////////////
+/*               STRUCTS, ENUMS, AND THREAD_LOCAL               */
 struct thread_pool {
-    pthread_mutex_t /* global_queue */ global_lock;     /* This lock is for ensuring only one thread accesses the global queue */
-    pthread_cond_t /* global_queue */ empty_queue;      /* This condition is to wait such that threads do not access the global queue when it is empty */
-    struct list /* struct future */ global_queue;       /* The global queue for external threads to submit futures to */
-    struct worker * workers;                            /* The array of worker threads */
-    bool shutting_down;                                 /* The boolean flag to check if pool is shutting down. If true, finish all current tasks and quit. */
+    pthread_mutex_t /* All data lock */ global_lock;
+    pthread_cond_t  /* Global queue condition */ global_cond;
+    int num_workers;
+    struct worker ** workers;
+    struct list global_queue;
+    bool shutting_down;
 };
 
-enum Fut_Statuses{      // Enum for the statuses of the Future tasks that are:
-    NOTSTARTED,               // waiting in the queue and not started
-    INPROGRESS,               // currently being worked on
-    COMPLETED                 // Finished
-}
+static enum future_status {
+    NOT_STARTED, 
+    IN_PROGRESS, 
+    COMPLETE
+};
 
 struct future {
-    struct list_elem elem;                              /* For adding to any list, global, local, or complete */
-    struct worker * future_owner;                       /* The first thread to take this task. Will set when the thread starts working on the task */
-    pthread_mutex_t /* task and data */ data_lock;      /* The lock on which worker thread can access the data */
-    pthread_cond_t data_cond;                           /* The conditional variable for the future tasks */
-    enum Fut_Statuses status;                           /* A variable to hold the status of the tasks in the worker queue */
-    fork_join_task_t task;                              /* The function pointer, called by future->task(data) */
-    void * data;                                        /* The data to pass into the function */
-    void * return_data;                                 /* To store the returned data after running the function */
+    struct list_elem elem;
+    pthread_cond_t complete;
+    struct thread_pool * pool;
+    struct worker * creator;
+    struct worker * owner;
+    enum future_status status;
+    fork_join_task_t function;
+    void * args;
+    void * retval;
 };
 
-struct worker {
-    struct list /* struct future */ local_queue;        /* The list of futures local to the thread */
+static struct worker {
+    pthread_t thread_id;
+    struct thread_pool * pool;
+    pthread_mutex_t lock;
+    struct list local_queue;
+    bool working;
 };
 
-static struct thread_pool * pool;
+static thread_local struct worker * worker;
+/*               STRUCTS, ENUMS, AND THREAD_LOCAL               */
+//////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////////////////////////////////////////////
+/*                            HELPER FUNCTIONS                            */
+static struct worker * create_worker(struct thread_pool * pool);
+static void * worker_func(void * arg);
+static struct future * create_future(void);
+/*                            HELPER FUNCTIONS                            */
+////////////////////////////////////////////////////////////////////////////
 
 struct thread_pool * 
 thread_pool_new(int nthreads) {
+    worker = NULL;
+    struct thread_pool * pool = (struct thread_pool *) malloc(sizeof(struct thread_pool));
     pthread_mutex_init(&pool->global_lock, NULL);
-    phtread_cond_init(&pool->empty_queue, NULL);
-    struct worker new_threads[nthreads];
-    pool->workers = new_threads;
+    pthread_cond_init(&pool->global_cond, NULL);
+    pool->workers = (struct worker **) malloc(nthreads * sizeof(struct worker *));
+    pool->shutting_down = false;
+    pthread_t threads[nthreads];
     for (int i = 0; i < nthreads; i++) {
-        // int rc = pthread_create()
+        pool->workers[i] = create_worker(pool);
+        int rc = pthread_create(&threads[i], NULL, worker_func, pool->workers[i]);
+        if (rc != 0) {
+            errno = rc;
+            perror("pthread_create");
+        } else {
+            pool->num_workers++;
+        }
     }
     return pool;
 }
 
-void 
-thread_pool_shutdown_and_destroy(struct thread_pool *tpool) {
-
-    // we need to set our shutdown variable and broadcast the condition var and it must be done atomatically
-    pthread_mutex_lock(&tpool->global_lock);
-
-    tpool -> shutting_down = true;                  /* Set the shutting down flag to true */
-    pthread_cond_broadcast(&tpool -> empty_queue);  /* Broadcast to everyone that the pool is shutting down */
-
-    pthread_mutex_unlock(&tpool->global_lock);
-
-
-    // join all the threads
-
-
-    // free everything to prevent memory leaks
-    free(tpool);
+static struct worker *
+create_worker(struct thread_pool * pool) {
+    struct worker * worker = (struct worker *) malloc(sizeof(struct worker *));
+    worker->pool = pool;
+    pthread_mutex_init(&worker->lock, NULL);
+    list_init(&worker->local_queue);
+    worker->working = false;
+    return worker;
 }
 
+static void *
+worker_func(void * arg) {
+    worker = arg;
+    worker->thread_id = pthread_self();
+    while (!worker->pool->shutting_down) {
 
-/*
-* Submit a fork join task to the thread pool and return a
-* future. The returned future can be used in future_get()
-* to obtain the result.
-* ’pool’ - the pool to which to submit
-* ’task’ - the task to be submitted.
-* ’data’ - data to be passed to the task’s function
-*
-* Returns a future representing this computation.
-*/
+    }
+    return NULL;
+}
+
+static struct future * 
+create_future(void) {
+    struct future * future = (struct future *) malloc(sizeof(struct future));
+    pthread_cond_init(&future->complete, NULL);
+    future->creator = worker;
+    future->owner = NULL;
+    future->status = NOT_STARTED;
+    future->retval = NULL;
+    return future;
+}
 
 struct future * 
 thread_pool_submit(struct thread_pool *pool, fork_join_task_t task, void * data) {
-
-    // Set up the future task that needs to be submitted
-    struct future *f;
-    f -> status = NOTSTARTED;   /* Enum status of future task */
-    f -> task = task;           /* Task being done by the future */
-    f -> data = data;           /* Data being passed into future task */
-    f -> return_data = NULL;    /* The data being returned, currently set to NULL since no return was made as of yet*/
-
-    // Init lock and conditionals for futures
-    pthread_mutex_init(&f->data_lock, NULL);
-    pthread_cond_init(&f->data_cond, NULL);
-
-    // We need to check to see if the task submitted is an external or internal submission
-
-    
-
-
-    return NULL; // Will eventually be return f when finished
-}
-
-void * 
-future_get(struct future * future) {
-    return future->return_data;
-}
-
-void 
-future_free(struct future * future) {
-    pthread_mutex_destroy(&future->data_lock);
-    free(future->task);
-    free(future->data);
-    free(future->return_data);
-    free(future);
+    /* Will need to add an else-branch for internal queue check later */
+    pthread_mutex_lock(&pool->global_lock);
+    struct future * future = create_future();
+    future->pool = pool;
+    future->function = task;
+    future->args = data;
+    list_push_back(&pool->global_queue, &future->elem);
+    pthread_mutex_unlock(&pool->global_lock);
+    return future;
 }
