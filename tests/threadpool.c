@@ -75,7 +75,7 @@ static thread_local struct worker * worker;
 // static struct worker * create_worker(struct thread_pool * pool);
 static struct future * create_future(void);
 static void * worker_func(void * arg);
-//static void execute_future(struct future * future);
+static void execute_future(struct future * future);
 
 /*------------------------------------------------------------------------*/
 
@@ -140,15 +140,7 @@ worker_func(void * arg) {
             pthread_mutex_unlock(&worker->pool->global_lock);
             f = list_entry(e, struct future, elem);             /* Set the future task to the elem e we got earlier */
             pthread_mutex_lock(&f->future_lock);
-            f->creator = worker;                                /* Set the futures creator to worker */
-            f->status = IN_PROGRESS;                            /* Set the futures status to in progress */
-            f->creator->working = true;                         /* Set the futures worker workeing to true so it cant be used until finished */
-            pthread_mutex_unlock(&f->future_lock);
-            f->retval = f->function(worker->pool, f->args);     /* Do the function to get futures retval */
-            pthread_mutex_lock(&f->future_lock);
-            f->status = COMPLETE;                               /* Set the future task to complete */
-            f->creator->working = false;                        /* Set the futures worker workeing to false cause it finished its assigned task */
-            pthread_cond_signal(&f->complete);                  /* Signal that the task is complete */
+            execute_future(f);
             pthread_mutex_unlock(&f->future_lock);
             continue;
         }
@@ -169,17 +161,17 @@ worker_func(void * arg) {
 
 /*------------------------------------------------------------------------*/
 
-// static void
-// execute_future(struct future * future) {
-//     future->owner = worker;
-//     worker->working = true;
-//     future->status = IN_PROGRESS;
-//     future->retval = future->function(future->pool, future->args);
-//     future->status = COMPLETE;
-//     worker->working = false;
-//     future->owner = NULL;
-//     pthread_cond_broadcast(&future->complete);
-// }
+static void
+execute_future(struct future * future) {
+    future->owner = worker;
+    worker->working = true;
+    future->status = IN_PROGRESS;
+    future->retval = future->function(future->pool, future->args);
+    future->status = COMPLETE;
+    worker->working = false;
+    future->owner = NULL;
+    pthread_cond_broadcast(&future->complete);
+}
 
 /*------------------------------------------------------------------------*/
 
