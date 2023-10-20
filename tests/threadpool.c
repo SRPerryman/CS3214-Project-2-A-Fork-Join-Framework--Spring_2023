@@ -24,6 +24,8 @@ struct thread_pool {
     struct worker ** workers;       /* Call to the worker struct */
     struct list global_queue;       /* The global queue of tasks that need to be done */
     bool shutting_down;             /* Threadpool shutdown flag*/
+    pthread_t *thread_id;
+    struct list worker_theft_list;
 };
 
 enum future_status {
@@ -33,11 +35,15 @@ enum future_status {
 };
 
 struct future {
+
+    struct worker * owner;          /* Stores who owns the job. If job is owned (aka in progress), threads attempting to steal will skip */
+    
+
     struct list_elem elem;
     pthread_cond_t complete;        /* Condition for threads to wait if future is not yet complete. */
-    struct thread_pool * pool;      /* For storing the pool. Needed to call future->function(struct pool*, void* data) */
+    pthread_mutex_t future_lock;
     struct worker * creator;        /* Stores who created the tasks. Will be assigned the thread_local variable in create_future() */
-    struct worker * owner;          /* Stores who owns the job. If job is owned (aka in progress), threads attempting to steal will skip */
+    struct thread_pool * pool;      /* For storing the pool. Needed to call future->function(struct pool*, void* data) */
     enum future_status status;      /* The enum for storing the progress of the future */
     fork_join_task_t function;      /* The function pointer */
     void * args;                    /* The arguments to the function */
@@ -46,10 +52,14 @@ struct future {
 
 struct worker {
     pthread_t thread_id;
+    bool working;
+
+    bool internal;
     struct thread_pool * pool;
     pthread_mutex_t lock;
     struct list local_queue;
-    bool working;
+    struct list_elem elem;
+    
 };
 
 static thread_local struct worker * worker;
@@ -62,22 +72,22 @@ static thread_local struct worker * worker;
 /*                            HELPER FUNCTIONS                            */
 /*------------------------------------------------------------------------*/
 
-static struct worker * create_worker(struct thread_pool * pool);
+// static struct worker * create_worker(struct thread_pool * pool);
 static struct future * create_future(void);
 static void * worker_func(void * arg);
-static void execute_future(struct future * future);
+//static void execute_future(struct future * future);
 
 /*------------------------------------------------------------------------*/
 
-static struct worker *
-create_worker(struct thread_pool * pool) {
-    struct worker * worker = (struct worker *) malloc(sizeof(struct worker));
-    worker->pool = pool;
-    pthread_mutex_init(&worker->lock, NULL);
-    list_init(&worker->local_queue);
-    worker->working = false;
-    return worker;
-}
+// static struct worker *
+// create_worker(struct thread_pool * pool) {
+//     struct worker * worker = (struct worker *) malloc(sizeof(struct worker));
+//     worker->pool = pool;
+//     pthread_mutex_init(&worker->lock, NULL);
+//     list_init(&worker->local_queue);
+//     worker->working = false;
+//     return worker;
+// }
 
 /*------------------------------------------------------------------------*/
 
@@ -85,6 +95,7 @@ static struct future *
 create_future(void) {
     struct future * future = (struct future *) malloc(sizeof(struct future));
     pthread_cond_init(&future->complete, NULL);
+    pthread_mutex_init(&future->future_lock, NULL);
     future->creator = worker;
     future->owner = NULL;
     future->status = NOT_STARTED;
@@ -96,47 +107,91 @@ create_future(void) {
 
 static void *
 worker_func(void * arg) {
-    worker = arg;
-    worker->thread_id = pthread_self();
-    while (!worker->pool->shutting_down) {
-        while (list_empty(&worker->pool->global_queue)) {
-            /* Attempt work helping */
-        }
-        if (!list_empty(&worker->pool->global_queue)) {
-            pthread_mutex_lock(&worker->pool->global_lock);
-            list_push_back(&worker->local_queue, list_pop_front(&worker->pool->global_queue));
+    // worker = arg;
+    // worker->thread_id = pthread_self();
+    // while (!worker->pool->shutting_down) {
+    //     while (list_empty(&worker->pool->global_queue)) {
+    //         /* Attempt work helping */
+    //     }
+    //     if (!list_empty(&worker->pool->global_queue)) {
+    //         pthread_mutex_lock(&worker->pool->global_lock);
+    //         list_push_back(&worker->local_queue, list_pop_front(&worker->pool->global_queue));
+    //         pthread_mutex_unlock(&worker->pool->global_lock);
+    //         execute_future(list_entry(list_pop_front(&worker->local_queue), struct future, elem));
+    //     }
+    // }
+
+    worker = (struct worker*) malloc(sizeof (struct worker));   /* Give worker dynamically allocated memory */
+    worker->pool = arg;                                         /* Set the worker pool to the passed arg */
+    worker->internal = true;                                    /* Set internal to true */
+
+    struct future* f = NULL;
+    struct list_elem* e = NULL;
+    pthread_mutex_lock(&worker->pool->global_lock);
+    list_push_front(&worker->pool->worker_theft_list, &worker->elem);
+    pthread_mutex_unlock(&worker->pool->global_lock);
+
+    while(worker->pool->shutting_down != true){                 /* Do while the pool is not shutting down*/
+
+        pthread_mutex_lock(&worker->pool->global_lock);         /* Lock the worker pool so we can alter it */
+        if(!list_empty(&worker->pool->global_queue)){           /* So long as the workers pool is not empty */          
+
+            e = list_pop_back(&worker->pool->global_queue);     /* Pop the element from the back of the queue to get the job for the worker */
             pthread_mutex_unlock(&worker->pool->global_lock);
-            execute_future(list_entry(list_pop_front(&worker->local_queue), struct future, elem));
+            f = list_entry(e, struct future, elem);             /* Set the future task to the elem e we got earlier */
+            pthread_mutex_lock(&f->future_lock);
+            f->creator = worker;                                /* Set the futures creator to worker */
+            f->status = IN_PROGRESS;                            /* Set the futures status to in progress */
+            f->creator->working = true;                         /* Set the futures worker workeing to true so it cant be used until finished */
+            pthread_mutex_unlock(&f->future_lock);
+            f->retval = f->function(worker->pool, f->args);     /* Do the function to get futures retval */
+            pthread_mutex_lock(&f->future_lock);
+            f->status = COMPLETE;                               /* Set the future task to complete */
+            f->creator->working = false;                        /* Set the futures worker workeing to false cause it finished its assigned task */
+            pthread_cond_signal(&f->complete);                  /* Signal that the task is complete */
+            pthread_mutex_unlock(&f->future_lock);
+            continue;
         }
+        // else{
+        //     // Work stealing in here?
+        //     continue;
+        // }
+        pthread_cond_wait(&worker->pool->global_cond,&worker->pool->global_lock);
+        pthread_mutex_unlock(&worker->pool->global_lock);
+
     }
+    pthread_mutex_unlock(&worker->pool->global_lock);
+    free(worker);
+
+
     return NULL;
 }
 
 /*------------------------------------------------------------------------*/
 
-static void
-execute_future(struct future * future) {
-    future->owner = worker;
-    worker->working = true;
-    future->status = IN_PROGRESS;
-    future->retval = future->function(future->pool, future->args);
-    future->status = COMPLETE;
-    worker->working = false;
-    future->owner = NULL;
-    pthread_cond_broadcast(&future->complete);
-}
+// static void
+// execute_future(struct future * future) {
+//     future->owner = worker;
+//     worker->working = true;
+//     future->status = IN_PROGRESS;
+//     future->retval = future->function(future->pool, future->args);
+//     future->status = COMPLETE;
+//     worker->working = false;
+//     future->owner = NULL;
+//     pthread_cond_broadcast(&future->complete);
+// }
 
 /*------------------------------------------------------------------------*/
 
-static void
-worker_destroy(struct worker * worker) {
-    pthread_join(worker->thread_id, NULL);
-    while (!list_empty(&worker->local_queue)) {
-        list_pop_front(&worker->local_queue);
-    }
-    pthread_mutex_destroy(&worker->lock);
-    free(worker);
-}
+// static void
+// worker_destroy(struct worker * worker) {
+//     pthread_join(worker->thread_id, NULL);
+//     while (!list_empty(&worker->local_queue)) {
+//         list_pop_front(&worker->local_queue);
+//     }
+//     pthread_mutex_destroy(&worker->lock);
+//     free(worker);
+// }
 
 /*------------------------------------------------------------------------*/
 /*                            HELPER FUNCTIONS                            */
@@ -150,22 +205,35 @@ worker_destroy(struct worker * worker) {
 
 struct thread_pool * 
 thread_pool_new(int nthreads) {
-    worker = NULL;
-    struct thread_pool * pool = (struct thread_pool *) malloc(sizeof(struct thread_pool));
-    pthread_mutex_init(&pool->global_lock, NULL);
-    pthread_cond_init(&pool->global_cond, NULL);
-    pool->workers = (struct worker **) malloc(nthreads * sizeof(struct worker *));
-    pool->shutting_down = false;
-    pthread_t threads[nthreads];
+    
+    // Setting threadpool specs
+    struct thread_pool * pool = (struct thread_pool *) malloc(sizeof(struct thread_pool));  /* Dynamically allocate memory for a threadpool pool */
+    pool->thread_id = malloc(nthreads * sizeof*pool->thread_id);                            /* Dynamically allocate memory for the thread_ids of the pool */
+    pool->shutting_down = false;                                                            /* Set the shutdown variable to the threadpool */
+    pool-> num_workers = nthreads;
+
+
+    // Initialize the worker specs
+    worker = (struct worker*) malloc(sizeof (struct worker));                           /* Dynamically allocate memory for the workers */ 
+    worker->internal = false;                                                           /* Set the the worker as not being an internal submission */
+    pthread_mutex_init(&worker->lock, NULL);                                            /* Initialize the workers lock */
+
+    // Initialize the lists, locks, and condition
+    list_init(&pool->global_queue);                                                     /* Initialize the pools global queue */
+    list_init(&pool->worker_theft_list);                                                /* Initialize the pools worker theft list */
+    pthread_mutex_init(&pool->global_lock, NULL);                                       /* Initialize the pools global lock */
+    pthread_cond_init(&pool->global_cond, NULL);                                        /* Initialize the pools condition variable */
+
     for (int i = 0; i < nthreads; i++) {
-        pool->workers[i] = create_worker(pool);
-        int rc = pthread_create(&threads[i], NULL, worker_func, pool->workers[i]);
+        // pool->workers[i] = create_worker(pool);
+        int rc = pthread_create(&pool->thread_id[i], NULL, worker_func, pool);
         if (rc != 0) {
             errno = rc;
             perror("pthread_create");
-        } else {
-            pool->num_workers++;
         }
+        // else{
+        //     pool->num_workers++;
+        // }
     }
     return pool;
 }
@@ -175,12 +243,23 @@ thread_pool_new(int nthreads) {
 struct future * 
 thread_pool_submit(struct thread_pool *pool, fork_join_task_t task, void * data) {
     /* Will need to add an else-branch for internal queue check later */
-    pthread_mutex_lock(&pool->global_lock);
     struct future * future = create_future();
-    future->pool = pool;
     future->function = task;
     future->args = data;
-    list_push_back(&pool->global_queue, &future->elem);
+
+    // Internal Check
+    if(worker->internal == true){
+        
+        pthread_mutex_lock(&worker->lock); 
+        list_push_back(&worker->local_queue,&future->elem);
+        pthread_mutex_unlock(&worker->lock);
+        pthread_cond_broadcast(&pool->global_cond);
+        return future;
+    }
+
+    pthread_mutex_lock(&pool->global_lock);
+    list_push_front(&pool->global_queue, &future->elem);
+    pthread_cond_broadcast(&pool->global_cond);
     pthread_mutex_unlock(&pool->global_lock);
     return future;
 }
@@ -189,20 +268,31 @@ thread_pool_submit(struct thread_pool *pool, fork_join_task_t task, void * data)
 
 void *
 future_get(struct future * future) {
-    pthread_mutex_lock(&future->pool->global_lock);
+
+
+
+    //this is for future workers that are not internal
+    // We still need to make that branch
+    pthread_mutex_lock(&future->future_lock);
     while (future->status != COMPLETE) {
-        if (worker != NULL) {
+        // if (worker != NULL) {
             if (future->status == NOT_STARTED) {
-                list_remove(&future->elem);
-                execute_future(future);
+                // We need to wait if future is called bvut not started
+                pthread_cond_wait(&future-> complete, &future->future_lock);
+                break;
             }
-            else {
-                /* Attempt to work help/steal */
+            else if(future->status == IN_PROGRESS){
+                // Same with if its in progress we have to wait
+                pthread_cond_wait(&future-> complete, &future->future_lock); 
+                break;
             }
-        } else {
-            pthread_cond_wait(&future->complete, &future->pool->global_lock);
-        }
+            else{
+                // If its done we just dont do anything
+                break;
+            }
+            
     }
+    pthread_mutex_unlock(&future->future_lock);
     return future->retval;
 }
 
@@ -221,16 +311,17 @@ future_free(struct future * future) {
 
 void 
 thread_pool_shutdown_and_destroy(struct thread_pool * pool) {
+    
+    // Set the sut down variables atomically the broadcast to all threads in the pool
     pthread_mutex_lock(&pool->global_lock);
     pool->shutting_down = true;
-    for (int i = 0; i < pool->num_workers; i++) {
-        worker_destroy(pool->workers[i]);
-    }
-    while (!list_empty(&pool->global_queue)) {
-        list_pop_front(&pool->global_queue);
-    }
+    pthread_cond_broadcast(&pool->global_cond);
     pthread_mutex_unlock(&pool->global_lock);
 
+    // Join all the threads
+    for (int i = 0; i < pool->num_workers; i++) {
+        pthread_join(pool->thread_id[i], NULL);
+    }
 }
 
 /*------------------------------------------------------------------------------*/
