@@ -43,7 +43,7 @@ struct future {
 struct worker {
     pthread_mutex_t worker_lock;        /* Local lock for this worker struct. Used when accessing local_queue. */
     pthread_cond_t worker_cond;         /* Local condition. Potentially used for work helping in case other worker tries to help? */
-    // int worker_position;                /* For work stealing/helping? Can either be checked here or randomly generated elsewhere. */
+    int worker_position;                /* For work stealing/helping? Can either be checked here or randomly generated elsewhere. */
     pthread_t thread_id;                /* The thread_id. Used for joining the threads at shutdown. */
     struct thread_pool * pool;          /* The pool that the thread holding this worker struct belongs to. */
     struct list local_queue;            /* The local queue of the thread. Used only when generating internal futures. */
@@ -60,19 +60,7 @@ static thread_local struct worker * local;
 
 static struct future * create_future(struct thread_pool * pool, fork_join_task_t task, void * data);
 static void * worker_func(void * arg);
-static void execute_future(struct future * future);
-
-/*------------------------------------------------------------------------*/
-
-// static struct worker *
-// create_worker(struct thread_pool * pool) {
-//     struct worker * worker = (struct worker *) malloc(sizeof(struct worker));
-//     worker->pool = pool;
-//     pthread_mutex_init(&worker->lock, NULL);
-//     list_init(&worker->local_queue);
-//     worker->working = false;
-//     return worker;
-// }
+static void execute_future(struct worker * executor, struct future * future, bool internal, bool steal_or_help, pthread_mutex_t curr_lock);
 
 /*------------------------------------------------------------------------*/
 
@@ -94,69 +82,100 @@ create_future(struct thread_pool * pool, fork_join_task_t task, void * data) {
 
 static void *
 worker_func(void * arg) {
-    // worker = arg;
-    // worker->thread_id = pthread_self();
-    // while (!worker->pool->shutting_down) {
-    //     while (list_empty(&worker->pool->global_queue)) {
-    //         /* Attempt work helping */
-    //     }
-    //     if (!list_empty(&worker->pool->global_queue)) {
-    //         pthread_mutex_lock(&worker->pool->global_lock);
-    //         list_push_back(&worker->local_queue, list_pop_front(&worker->pool->global_queue));
-    //         pthread_mutex_unlock(&worker->pool->global_lock);
-    //         execute_future(list_entry(list_pop_front(&worker->local_queue), struct future, elem));
-    //     }
-    // }
-
-    local = arg;
-    struct future* f = NULL;
-    struct list_elem* e = NULL;
+    local = (struct worker *) arg;
+    /* While the shutdown flag has not been set: */
     pthread_mutex_lock(&local->pool->global_lock);
-    pthread_mutex_unlock(&local->pool->global_lock);
-
-    while(!local->pool->shutting_down){                 /* Do while the pool is not shutting down*/
-
-        pthread_mutex_lock(&local->pool->global_lock);         /* Lock the worker pool so we can alter it */
-        if(!list_empty(&local->pool->global_queue)){           /* So long as the workers pool is not empty */          
-
-            e = list_pop_back(&local->pool->global_queue);     /* Pop the element from the back of the queue to get the job for the worker */
-            pthread_mutex_unlock(&local->pool->global_lock);
-            f = list_entry(e, struct future, elem);             /* Set the future task to the elem e we got earlier */
-            execute_future(f);
-            continue;
+    while (!local->pool->shutting_down) {
+        /* We want to check if we did any tasks per loop, whether it's a
+           global future or a stolen future. */
+        bool worked = false;
+        if (!list_empty(&local->pool->global_queue)) {
+            execute_future( /* Worker executing the function? */ local, 
+                            /* Future to execute? */ NULL, /* Will get the future in the function! */
+                            /* Internal task? */ false, /* No, it's from the global queue! */
+                            /* Is the worker stealing or helping? */ false, /* No, it's from the global queue! */
+                            /* Current lock being held? */ local->pool->global_lock);
+            worked = true;
         }
-        // else{
-        //     // Work stealing in here?
-        //     continue;
-        // }
-        pthread_cond_wait(&local->pool->global_cond,&local->pool->global_lock);
         pthread_mutex_unlock(&local->pool->global_lock);
-
+        /* If global queue is empty, attempt stealing. From Colin: steal as
+           long as possible, then wait. We can maximize this by looping through
+           the worker structs for a few loops and then waiting. Circular array
+           or randomization perhaps? */
+        if (!worked) {
+            int position = (local->worker_position + 1) % local->pool->num_workers;
+            bool full_loop = false;
+            while (!full_loop) {
+                /* Look into the position's worker struct and check if their list is non-empty: */
+                pthread_mutex_lock(&local->pool->pool_workers[position]->worker_lock);
+                /* If we can steal a future: */
+                if (!list_empty(&local->pool->pool_workers[position]->local_queue)) {
+                    execute_future( /* Victim of work stealing? */ local->pool->pool_workers[position], 
+                                    /* Future to execute? */ NULL, /* N/A, function will get the future for us!*/
+                                    /* Internal task? */ true, /* The only way we can steal is if they generated an internal task. */
+                                    /* Is the worker stealing or helping? */ true, /* Yes, stealing! */
+                                    /* Current lock being held? */ local->pool->pool_workers[position]->worker_lock);
+                    pthread_mutex_unlock(&local->pool->pool_workers[position]->worker_lock); /* Since the function relocks but doesn't unlock. */
+                    worked = true;
+                    break;
+                }
+                /* Otherwise, move onto the next worker struct and try again.*/
+                pthread_mutex_unlock(&local->pool->pool_workers[position]->worker_lock);
+                position = (position + 1) % local->pool->num_workers;
+                /* If we've fully looped through all workers, quit. */
+                if (position == local->worker_position) {
+                    full_loop = true;
+                }
+            }
+        }
+        pthread_mutex_lock(&local->pool->global_lock);
+        /* If we've failed to get execute any futures, the global queue is still empty, and the pool is not yet shutting down: */
+        if (!list_empty(&local->pool->global_queue) && worked && !local->pool->shutting_down) {
+            pthread_cond_wait(&local->pool->global_cond, &local->pool->global_lock);
+        }
     }
     pthread_mutex_unlock(&local->pool->global_lock);
-    free(local);
-
-
     return NULL;
 }
 
 /*------------------------------------------------------------------------*/
 
 static void
-execute_future(struct future * future) {
-    future->executor = local;
-    future->status = IN_PROGRESS;
-    future->result = future->function(future->pool, future->func_args);
-    future->status = COMPLETED;
-    future->executor = NULL;
-    pthread_cond_broadcast(&future->task_complete);
+execute_future(struct worker * executor /* or thief for helping */, struct future * future, bool internal, bool steal_or_help, pthread_mutex_t curr_lock) {
+    /* If the future is an external submission: */
+    struct future * to_execute;
+    if (!internal) {
+        /* Grab the future from the front of the global queue. */
+        to_execute = list_entry(list_pop_front(&local->pool->global_queue), struct future, elem);
+    } else {
+        if (steal_or_help) { /* If stealing or helping, we will have passed in the thief's or victim's worker struct: */
+            /* Grab the first task off the front of the worker's queue to help it. */
+            to_execute = list_entry(list_pop_front(&executor->local_queue), struct future, elem);
+        }
+        else { /* Otherwise, we will have passed in the future we want to execute from the thread's own internal list: */
+            list_remove(&future->elem); /* Simply remove the future we want to execute from whichever queue it was in. */
+            to_execute = future;
+        }
+    }
+
+    /* Execute the task and set all necessary values while doing so: */
+    to_execute->executor = local;
+    to_execute->status = IN_PROGRESS;
+    pthread_mutex_unlock(&curr_lock);
+    to_execute->result = to_execute->function(to_execute->pool, to_execute->func_args);
+    pthread_mutex_lock(&curr_lock);
+    to_execute->status = COMPLETED;
+
+    /* Upon completion, signal the task completion flag so other threads know: */
+    pthread_cond_broadcast(&to_execute->task_complete);
+    /* Additionally, signal the worker (or thief) condition to let other threads know an
+       update has occurred to the local queue and a check is available. */
+    pthread_cond_broadcast(&executor->worker_cond);
 }
 
 /*------------------------------------------------------------------------*/
 /*                            HELPER FUNCTIONS                            */
 /*------------------------------------------------------------------------*/
-
-
 
 /*------------------------------------------------------------------------------*/
 /*                            THREADPOOL.H FUNCTIONS                            */
@@ -187,7 +206,7 @@ thread_pool_new(int nthreads) {
         pool->pool_workers[i] = (struct worker *) malloc(sizeof(struct worker));
         pthread_mutex_init(&pool->pool_workers[i]->worker_lock, NULL);
         pthread_cond_init(&pool->pool_workers[i]->worker_cond, NULL);
-        // pool->pool_workers[i]->worker_position = i;
+        pool->pool_workers[i]->worker_position = i;
         pool->pool_workers[i]->thread_id = thread_ids[i];
         pool->pool_workers[i]->pool = pool;
         list_init(&pool->pool_workers[i]->local_queue);
@@ -252,23 +271,32 @@ future_get(struct future * future) {
         pthread_mutex_lock(&future->creator->worker_lock);
         /* Check all three cases of the future's progress: */
         if (future->status == NOT_STARTED) {    /* If not yet started, have the thread work on the future itself. */
-            list_remove(&future->elem);         /* Since it's internal and we already have the worker's lock locked, we can remove the future. */
-            future->executor = local;           /* Sets the executor to itself (could also use future->creator as it's the same) */
-            future->status = IN_PROGRESS;       /* Sets the future's status to IN_PROGRESS here so that access is still protected. */
-
-            /* Temporarily unlocks the lock to execute the future. Locks so final unlocking does not double unlock. */
-            pthread_mutex_unlock(&future->creator->worker_lock);
-            future->result = future->function(future->pool, future->func_args);
-            pthread_mutex_lock(&future->creator->worker_lock);
-
-            future->status = COMPLETED;
-            /* This broadcast is in the situation where a future generates more than three internal futures
-               and more than three worker threads exist. The original thread finishes a future, one work helper
-               is executing a future, and a third thread is waiting. In this case, the broadcast signals to the
-               third (and more) threads that there may be a future to steal and execute. */
-            pthread_cond_broadcast(&local->worker_cond);
+            execute_future( /* Worker executing the function? */ local, 
+                            /* Future to execute? */ future, 
+                            /* Internal task? */ true, 
+                            /* Is the worker stealing or helping? */ false, 
+                            /* Current lock being held? */ future->creator->worker_lock);
         } else if (future->status == IN_PROGRESS) { /* If started, start work helping. */
-
+            /* Keep attempting to take futures from the thief worker to shorten their queue: */
+            while (future->status != COMPLETED) {
+                /* Switch to the thief's lock since we're now accessing their queue: */
+                pthread_mutex_unlock(&future->creator->worker_lock);
+                pthread_mutex_lock(&future->executor->worker_lock); /* If in progress, then executor worker must have been set. */
+                while (!list_empty(&future->executor->local_queue)) {
+                    execute_future( /* Worker we're helping? */ future->executor, 
+                                    /* Future to execute? */ NULL,
+                                    /* Internal task? */ true, 
+                                    /* Is the worker stealing or helping? */ true, 
+                                    /* Current lock being held? */ future->executor->worker_lock);
+                }
+                /* After checking that the list is empty, switch locks back to the original lock. */
+                pthread_mutex_unlock(&future->executor->worker_lock);
+                pthread_mutex_lock(&future->creator->worker_lock);
+                /* And if the future is still not done, wait. */
+                if (future->status != COMPLETED) {
+                    pthread_cond_wait(&future->task_complete, &future->creator->worker_lock);
+                }
+            }
         } 
         /* Includes the else case: if the task is complete, unlock and claim the result. */
         pthread_mutex_unlock(&future->creator->worker_lock);
@@ -292,16 +320,28 @@ future_free(struct future * future) {
 void 
 thread_pool_shutdown_and_destroy(struct thread_pool * pool) {
     
-    // Set the sut down variables atomically the broadcast to all threads in the pool
+    /* Set the shut down variables atomically and broadcast to all threads in the pool. */
     pthread_mutex_lock(&pool->global_lock);
     pool->shutting_down = true;
-    pthread_cond_broadcast(&pool->global_cond);
     pthread_mutex_unlock(&pool->global_lock);
+    pthread_cond_broadcast(&pool->global_cond);
 
-    // Join all the threads
+    /* Join all the threads first (they'll auto stop due to the shutdown flag). */
     for (int i = 0; i < pool->num_workers; i++) {
         pthread_join(pool->pool_workers[i]->thread_id, NULL);
     }
+    /* Free and destroy everything in each worker. */
+    for (int i = 0; i < pool->num_workers; i++) {
+        pthread_mutex_destroy(&pool->pool_workers[i]->worker_lock);
+        pthread_cond_destroy(&pool->pool_workers[i]->worker_cond);
+        free(pool->pool_workers[i]);
+    }
+
+    /* Free and destroy everything in the pool, then free the pool itself. */
+    pthread_mutex_destroy(&pool->global_lock);
+    pthread_cond_destroy(&pool->global_cond);
+    free(pool->pool_workers);
+    free(pool);
 }
 
 /*------------------------------------------------------------------------------*/
