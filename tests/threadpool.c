@@ -8,6 +8,7 @@
 #include <threads.h>
 #include <sys/sysinfo.h>
 #include <assert.h>
+// #include <semaphore.h>
 
 #include "threadpool.h"
 #include "list.h"
@@ -49,6 +50,7 @@ struct worker {
 };
 
 static thread_local struct worker * local;
+// static sem_t external_future_get;
 
 /*------------------------------------------------------------------------*/
 /*                            HELPER FUNCTIONS                            */
@@ -113,7 +115,7 @@ worker_func(void * arg) {
         }
         pthread_mutex_lock(&local->pool->global_lock);
         /* If we've failed to get execute any futures, the global queue is still empty, and the pool is not yet shutting down: */
-        if (!list_empty(&local->pool->global_queue) && !worked_task && !local->pool->shutting_down) {
+        if (list_empty(&local->pool->global_queue) && !worked_task && !local->pool->shutting_down) {
             pthread_cond_wait(&local->pool->global_cond, &local->pool->global_lock);
         }
     }
@@ -133,6 +135,7 @@ execute_external_future(struct thread_pool * pool) {
     pthread_mutex_lock(&pool->global_lock);
     future->status = COMPLETED;
     pthread_cond_broadcast(&future->task_complete);
+    // sem_post(&external_future_get);
     pthread_cond_broadcast(&local->worker_cond);
 }
 
@@ -193,6 +196,7 @@ thread_pool_new(int nthreads) {
 
     /* Set up thread local variable: */
     local = NULL;
+    // sem_init(&external_future_get, 0, 0);
 
     /* Optimization: Setting Stack Size */
     pthread_attr_t attr;
@@ -250,15 +254,16 @@ thread_pool_submit(struct thread_pool *pool, fork_join_task_t task, void * data)
         future->creator = NULL;
         pthread_mutex_lock(&pool->global_lock);
         list_push_back(&pool->global_queue, &future->elem);
+        pthread_cond_signal(&pool->global_cond);
         pthread_mutex_unlock(&pool->global_lock);
     } else { /* If the task is an internal submission: */
         future->creator = local;
         pthread_mutex_lock(&local->worker_lock);
         list_push_back(&local->local_queue, &future->elem);
         pthread_mutex_unlock(&local->worker_lock);
+        pthread_cond_signal(&pool->global_cond);
     }
     /* Wake up a single thread (to avoid racing) to restart main loop: */
-    pthread_cond_signal(&pool->global_cond);
     return future;
 }
 
@@ -273,7 +278,6 @@ future_get(struct future * future) {
         while (future->status != COMPLETED) { /* While the future is incomplete, */
             /* Let other threads run and try to complete the future. */
             pthread_cond_wait(&future->task_complete, &future->pool->global_lock);
-            
         }
         /* Unlock the lock for the final time and claim the result. */
         pthread_mutex_unlock(&future->pool->global_lock);
@@ -340,6 +344,7 @@ thread_pool_shutdown_and_destroy(struct thread_pool * pool) {
     pool->shutting_down = true;
     pthread_mutex_unlock(&pool->global_lock);
     pthread_cond_broadcast(&pool->global_cond);
+    // sem_destroy(&external_future_get);
 
     /* Join all the threads first (they'll auto stop due to the shutdown flag). */
     for (int i = 0; i < pool->num_workers; i++) {
