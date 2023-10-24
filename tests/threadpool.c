@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/sysinfo.h> /* For get_nprocs() */
 
 #include "threadpool.h"
 #include "list.h"
@@ -205,6 +206,13 @@ thread_pool_new(int nthreads) {
     /* Sets up an array of pthread_t values for each worker */
     pthread_t thread_ids[nthreads];
 
+    /* Sets up the attributes for optimization */
+    pthread_attr_t t_attr;
+    pthread_attr_init(&t_attr);
+    pthread_attr_setstacksize(&t_attr, 1<<20);
+    cpu_set_t cpus;
+    int num_procs_avail = get_nprocs();
+
     /* Lock the global lock so that we can start setting up the worker threads and running them */
     pthread_mutex_lock(&pool->global_lock);
     for (int i = 0; i < nthreads; i++) {
@@ -217,6 +225,10 @@ thread_pool_new(int nthreads) {
         pool->pool_workers[i]->pool = pool;
         list_init(&pool->pool_workers[i]->local_queue);
 
+        CPU_ZERO(&cpus);
+        CPU_SET(i % num_procs_avail, &cpus);
+        pthread_attr_setaffinity_np(&t_attr, sizeof(cpus), &cpus);
+
         /* Initializes all the threads */
         int rc = pthread_create(&pool->pool_workers[i]->thread_id, NULL, worker_func, pool->pool_workers[i]);
         if (rc != 0) {
@@ -226,6 +238,7 @@ thread_pool_new(int nthreads) {
     }
     /* Unlock the global lock and return the pool to the external thread. */
     pthread_mutex_unlock(&pool->global_lock);
+    pthread_attr_destroy(&t_attr);  
     return pool;
 }
 
