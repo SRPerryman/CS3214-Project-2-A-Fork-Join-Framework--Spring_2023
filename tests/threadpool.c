@@ -13,29 +13,28 @@
 #include "list.h"
 #include <signal.h>
 
-struct thread_pool {
-    pthread_mutex_t global_lock;    /* Global lock: Locks when accessing threadpool information. */
-    char pad[24];
-    pthread_cond_t global_cond;     /* Global cond: Used to signal when more tasks are ready and for shutting down. */
-    int num_workers;                /* To keep track of number of workers. */
-    char pad2[12];
-    struct worker ** pool_workers;  /* The array of pointers to the worker struct. */
-    struct list global_queue;       /* The global queue of futures. */
-    bool shutting_down;             /* Signal for setting in threadpool_shutdown_and_destroy. */
-    char pad3[63];
-};
-
 enum future_status {NOT_STARTED, IN_PROGRESS, COMPLETED};
+
+struct thread_pool {
+    int num_workers;                /* To keep track of number of workers. */
+    pthread_mutex_t global_lock;    /* Global lock: Locks when accessing threadpool information. */
+    struct worker ** pool_workers;  /* The array of pointers to the worker struct. */
+    char pad[8];
+    bool shutting_down;             /* Signal for setting in threadpool_shutdown_and_destroy. */
+    struct list global_queue;       /* The global queue of futures. */
+    pthread_cond_t global_cond;     /* Global cond: Used to signal when more tasks are ready and for shutting down. */
+};
 
 struct future {
     struct thread_pool * pool;      /* The pool that this future is added to. Used to access everything else from within the future. */
-    fork_join_task_t function;      /* The function to be performed within this future. */
     void * func_args;               /* The arguments to be provided to the function. */
+    fork_join_task_t function;      /* The function to be performed within this future. */
+    struct worker * executor;       /* The thread that takes this future and attempts to execute it. Can be set when working, stealing, or helping. */
+    struct worker * creator;        /* The thread that created this future in thread_pool_submit. Will be NULL if submitted externally. */
+    char pad[12];
     void * result;                  /* The result of performing the function on the data. */
     enum future_status status;      /* The status of the progress of the future: not started, in progress, or completed. Paired with the condition. */
     pthread_cond_t task_complete;   /* The condition to signal when the future's execution is complete. Paired with the enum future_status COMPLETE. */
-    struct worker * executor;       /* The thread that takes this future and attempts to execute it. Can be set when working, stealing, or helping. */
-    struct worker * creator;        /* The thread that created this future in thread_pool_submit. Will be NULL if submitted externally. */
     struct list_elem elem;          /* Used to add the future to a queue. Used for all queues (global and worker local). */
 };
 
@@ -46,6 +45,7 @@ struct worker {
     pthread_t thread_id;                /* The thread_id. Used for joining the threads at shutdown. */
     struct thread_pool * pool;          /* The pool that the thread holding this worker struct belongs to. */
     struct list local_queue;            /* The local queue of the thread. Used only when generating internal futures. */
+    char pad[48];
 };
 
 static thread_local struct worker * local;
@@ -59,6 +59,7 @@ static void * worker_func(void * arg);
 static void execute_external_future(struct thread_pool * pool);
 static void execute_steal(struct worker * victim);
 static void execute_self(struct future * future);
+// static void print_offsets(void);
 
 /*------------------------------------------------------------------------S*/
 
@@ -174,8 +175,10 @@ execute_self(struct future * future) {
 /* May need optimization, but this should set everything up. CPU pinning maybe? */
 struct thread_pool * 
 thread_pool_new(int nthreads) {
+    /* Test offsets, comment when done. */
+    // print_offsets();
+
     /* Creating the pool and everything in it. */
-    printf("%ld\n", sizeof(struct future));
     struct thread_pool * pool = (struct thread_pool *) malloc(sizeof(struct thread_pool));
     pthread_mutex_init(&pool->global_lock, NULL);
     pthread_cond_init(&pool->global_cond, NULL);
@@ -270,48 +273,49 @@ future_get(struct future * future) {
         while (future->status != COMPLETED) { /* While the future is incomplete, */
             /* Let other threads run and try to complete the future. */
             pthread_cond_wait(&future->task_complete, &future->pool->global_lock);
+            
         }
         /* Unlock the lock for the final time and claim the result. */
         pthread_mutex_unlock(&future->pool->global_lock);
         return future->result;
-    }
-    /* If a worker thread is attempting to claim the result of an internal submission: */
-    pthread_mutex_lock(&future->creator->worker_lock);
-    /* Check all three cases of the future's progress: */
-    if (future->status == NOT_STARTED) {    /* If not yet started, have the thread work on the future itself. */
-        execute_self(future);
-    } else if (future->status == IN_PROGRESS) { /* If started, start work helping. */
-        /* Keep attempting to take futures from the thief worker to shorten their queue: */
-        while (future->status != COMPLETED) {
-            /* Switch to the thief's lock since we're now accessing their queue: */
-            pthread_mutex_unlock(&future->creator->worker_lock);
-            pthread_mutex_lock(&future->executor->worker_lock); /* If in progress, then executor worker must have been set. */
-            while (!list_empty(&future->executor->local_queue)) {
-                struct future * help_future = list_entry(list_pop_back(&future->executor->local_queue), struct future, elem);
-                help_future->status = IN_PROGRESS;
-                help_future->executor = local;
-                pthread_mutex_unlock(&future->executor->worker_lock);
-                help_future->result = help_future->function(help_future->pool, help_future->func_args);
-                pthread_mutex_lock(&future->executor->worker_lock);
-                help_future->status = COMPLETED;
-                pthread_cond_broadcast(&help_future->task_complete);
-                pthread_cond_broadcast(&future->executor->worker_cond);
+    } else { /* If a worker thread is attempting to claim the result of an internal submission: */
+        pthread_mutex_lock(&future->creator->worker_lock);
+        /* Check all three cases of the future's progress: */
+        if (future->status == NOT_STARTED) {    /* If not yet started, have the thread work on the future itself. */
+            execute_self(future);
+        } else if (future->status == IN_PROGRESS) { /* If started, start work helping. */
+            /* Keep attempting to take futures from the thief worker to shorten their queue: */
+            while (future->status != COMPLETED) {
+                /* Switch to the thief's lock since we're now accessing their queue: */
+                pthread_mutex_unlock(&future->creator->worker_lock);
+                pthread_mutex_lock(&future->executor->worker_lock); /* If in progress, then executor worker must have been set. */
+                while (!list_empty(&future->executor->local_queue)) {
+                    struct future * help_future = list_entry(list_pop_back(&future->executor->local_queue), struct future, elem);
+                    help_future->status = IN_PROGRESS;
+                    help_future->executor = future->executor;
+                    pthread_mutex_unlock(&future->executor->worker_lock);
+                    help_future->result = help_future->function(help_future->pool, help_future->func_args);
+                    pthread_mutex_lock(&future->executor->worker_lock);
+                    help_future->status = COMPLETED;
+                    pthread_cond_broadcast(&help_future->task_complete);
+                    pthread_cond_broadcast(&future->executor->worker_cond);
 
-                if (future->status == COMPLETED) {
-                    break;
+                    if (future->status == COMPLETED) {
+                        break;
+                    }
+                }
+                /* After checking that the list is empty, switch locks back to the original lock. */
+                pthread_mutex_unlock(&future->executor->worker_lock);
+                pthread_mutex_lock(&future->creator->worker_lock);
+                /* And if the future is still not done, wait. */
+                if (future->status != COMPLETED) {
+                    pthread_cond_wait(&future->task_complete, &future->creator->worker_lock);
                 }
             }
-            /* After checking that the list is empty, switch locks back to the original lock. */
-            pthread_mutex_unlock(&future->executor->worker_lock);
-            pthread_mutex_lock(&future->creator->worker_lock);
-            /* And if the future is still not done, wait. */
-            if (future->status != COMPLETED) {
-                pthread_cond_wait(&future->task_complete, &future->creator->worker_lock);
-            }
-        }
-    } 
-    /* Includes the else case: if the task is complete, unlock and claim the result. */
-    pthread_mutex_unlock(&future->creator->worker_lock);
+        } 
+        /* Includes the else case: if the task is complete, unlock and claim the result. */
+        pthread_mutex_unlock(&future->creator->worker_lock);
+    }
     return future->result;
 }
 
@@ -354,6 +358,41 @@ thread_pool_shutdown_and_destroy(struct thread_pool * pool) {
     free(pool->pool_workers);
     free(pool);
 }
+
+// static void
+// print_offsets(void) {
+//     printf("Threadpool Offsets:\n-------------------\n");
+//     printf("num_workers:       %zu\n", offsetof(struct thread_pool, num_workers));
+//     printf("global_lock:       %zu\n", offsetof(struct thread_pool, global_lock));
+//     printf("pool_workers:      %zu\n", offsetof(struct thread_pool, pool_workers));
+//     printf("shutting_down:     %zu\n", offsetof(struct thread_pool, shutting_down));
+//     printf("global_queue:      %zu\n", offsetof(struct thread_pool, global_queue));
+//     printf("global_cond:       %zu\n", offsetof(struct thread_pool, global_cond));
+
+//     printf("\n");
+
+//     printf("Future Offsets:\n---------------\n");
+//     printf("pool:           %zu\n", offsetof(struct future, pool));
+//     printf("func_args:      %zu\n", offsetof(struct future, func_args));
+//     printf("function:       %zu\n", offsetof(struct future, function));
+//     printf("executor:       %zu\n", offsetof(struct future, executor));
+//     printf("creator:        %zu\n", offsetof(struct future, creator));
+//     printf("result:         %zu\n", offsetof(struct future, result));
+//     printf("status:         %zu\n", offsetof(struct future, status));
+//     printf("task_complete:  %zu\n", offsetof(struct future, task_complete));
+//     printf("elem:           %zu\n", offsetof(struct future, elem));
+
+//     printf("\n");
+
+//     printf("Worker Offsets:\n---------------\n");
+//     printf("worker_lock: %zu\n", offsetof(struct worker, worker_lock));
+//     printf("worker_cond: %zu\n", offsetof(struct worker, worker_cond));
+//     printf("position:    %zu\n", offsetof(struct worker, position));
+//     printf("thread_id:   %zu\n", offsetof(struct worker, thread_id));
+//     printf("pool:        %zu\n", offsetof(struct worker, pool));
+//     printf("local_queue: %zu\n", offsetof(struct worker, local_queue));
+//     printf("a:           %zu\n", offsetof(struct worker, pad));
+// }
 
 /*------------------------------------------------------------------------------*/
 /*                            THREADPOOL.H FUNCTIONS                            */
